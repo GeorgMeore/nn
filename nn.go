@@ -41,6 +41,7 @@ func tanh(x float64) (float64, float64) {
 }
 
 func cost(out, target Vector) float64 {
+	bug(len(out) != len(target))
 	c := 0.0
 	for i := range out {
 		t := (out[i] - target[i])
@@ -56,12 +57,14 @@ type NN struct {
 }
 
 func newnn(f Activation, layers ...int) *NN {
+	bug(len(layers) < 2)
 	n := NN{
 		f: f,
 		b: make([]Vector, len(layers)-1),
 		w: make([]Matrix, len(layers)-1),
 	}
 	for l := range n.w {
+		bug(layers[l] < 1 || layers[l+1] < 1)
 		n.b[l] = make(Vector, layers[l+1])
 		n.w[l] = make(Matrix, layers[l+1])
 		for j := range n.w[l] {
@@ -89,6 +92,7 @@ func newevalctx(n *NN) *E {
 }
 
 func eval(e *E, in Vector) Vector {
+	bug(len(in) != len(e.n.w[0][0]))
 	out := Vector(nil)
 	for l, w := range e.n.w {
 		out = e.a[l%2][:len(w)]
@@ -139,6 +143,7 @@ func newtrainctx(n *NN) *T {
 }
 
 func forward(t *T) {
+	bug(len(t.a[0]) != len(t.n.w[0][0]))
 	for l, w := range t.n.w {
 		for i := range w {
 			z := t.n.b[l][i]
@@ -217,11 +222,15 @@ func backprop(t *T) {
 		t.dCdz[L][i] = 2 * (t.a[L+1][i] - t.target[i]) * t.df[L][i]
 	}
 	for l := L - 1; l >= 0; l-- {
-		for i, r := range t.n.w[l+1] {
+		w := t.n.w[l+1]
+		for i := range w {
 			d := t.dCdz[l+1][i]
-			for j, v := range r {
-				t.dCdz[l][j] += d * v * t.df[l][j]
+			for j := range t.dCdz[l] {
+				t.dCdz[l][j] += d * w[i][j]
 			}
+		}
+		for i := range t.dCdz[l] {
+			t.dCdz[l][i] *= t.df[l][i]
 		}
 	}
 	for l := range t.dCdz {

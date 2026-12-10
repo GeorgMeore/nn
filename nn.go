@@ -167,7 +167,7 @@ func ddx(t *T, x *float64, dx float64) float64 {
 	return (c2 - c1) / (dx * 2)
 }
 
-// calculate the gradient via finite differencies (for debugging)
+// calculate the gradient via finite differences (for debugging)
 func fdiff(t *T, dx float64) {
 	for l := range t.n.w {
 		for i := range t.n.w[l] {
@@ -185,30 +185,35 @@ of the cost function with respect to the model parameters (weights and biases).
 
 It's trivial to compute each ∂C/∂w[l][i][j] and ∂C/∂b[l][i], it's just nested
 chain rule application (g(u), f(x): d/dx g(f(x)) = (d/du g) * (d/dx f)).
-The trick is to avoid duplicate partial derivative computations.
+The trick is to avoid duplicate intermediate computations.
 
-Instead of directly going for the full gradient, we first iteratively compute
-derivatives of the cost function by each neuron's input ẟ[l][i] = ∂C/∂z[l][i].
+Instead of directly going for the full gradient, backprop iteratively computes
+a per-node ẟ value. Each parameter's p derivative ∂C/∂p is a sum of long product
+chains of the form P*∂z/∂p (where z = w*a + b is the input of the p's neuron).
+And ẟ[l][i] is the sum over all P such for the i-th neuron of the l-th layer, and
+that's a purely algebraric way to get the formula.
+
+But there's a more intuitive way (although this version is not very rigorous)
+of looking at ẟ[l][i] as ∂C/∂z[l][i], the multiplicative factor between a small
+input change ∆z[l][i] and the corresponding cost change ∆C.
 
 For the last layer (L) ẟ can be easily computed directly:
   ẟ[L][i] = ∂C/∂z[L][i]
           = ∂C/∂a[L+1][i] * ∂a[L+1][i]/∂z[L][i]
           = 2*(a[L+1][i] - y[i]) * f'(z[L][i])
 
-When calculating ẟ[l][i] we are determining the multiplicative factor
-between a small change to ∆z[l][i] and the corresponding cost change ∆C.
-
 So let's trace what happens when the input of a hidden layer's neuron changes:
 
-  1. Since output activation a[l+1][i] = f(z[l][i]), we can find it's change:
+  1. Since output activation a[l+1][i] = f(z[l][i]), we can find its change:
        ∆a[l+1][i] = ∆z[l][i] * f'(z[l][i])
   2. This activation change causes variation in next layer inputs:
-     for the j-th next layer neuron it's input shifts by ∆a[l+1][i] * w[l+1][j][i].
+     for the j-th next layer neuron its input shifts by ∆a[l+1][i] * w[l+1][j][i].
   3. If we know how those next layer inputs affect the cost (i.e. ẟ[l+1]), we can
-     we can compute how much it changes:
+     add up those changes (we can sum these, since C(z[l+1]) is differentiable)
+     and get:
        ∆C = ∑[j] ∆z[l][i] * f'(z[l][i]) * w[l+1][j][i] * ẟ[l+1][j].
 
-This means that we can recursively compute ẟ going from the "front" to the "back"
+This means that we can recursively compute ẟ going from the output layer to the input
 of the network using this formula:
 
   ẟ[l][i] = ∑[j] f'(z[l][i]) * w[l+1][j][i] * ẟ[l+1][j]

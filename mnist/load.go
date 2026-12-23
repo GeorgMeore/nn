@@ -1,7 +1,6 @@
 package mnist
 
 import "encoding/binary"
-import "fmt"
 import _ "embed"
 
 var images [][]byte
@@ -97,7 +96,7 @@ func Load() [][2][]float64 {
 	for i := range images {
 		data[i][0] = make([]float64, 28*28)
 		for j := range images[i] {
-			data[i][0][j] = float64(images[i][j])/255.0
+			data[i][0][j] = float64(images[i][j]) / 255.0
 		}
 		data[i][1] = digits[labels[i]]
 	}

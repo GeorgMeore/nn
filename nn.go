@@ -4,6 +4,8 @@ import "fmt"
 import "math"
 import "math/rand"
 
+import "nn/mnist"
+
 func bug(c bool) {
 	if c {
 		panic("bug!")
@@ -249,53 +251,154 @@ func backprop(t *T) {
 	}
 }
 
-func train(n *NN, data [][2]Vector, epochs int, rate float64) {
+/*
+Fisher–Yates is quite an interesting little algorithm that given
+a uniform random number generator produces a uniformly random
+permutation of a sequence (i.e. for all p1/p2 = shuffle(s), P(p1) = P(p2))
+
+To prove this fact let's consider a sequence of n possibly repeating
+elements: c1(count) of e1, c2 of e2, ..., ck of ek (∑[k]ck = n, and
+all e1, ..., ek are distinct).
+
+Let's find the probability of producing a particular permutation
+p = (p1, ..., pn) (note that two permutations p1 and p2 are equal if all
+of their elements are equal).
+
+If n = 1 then trivially P(p) = 1 = 1!/1!.
+
+Suppose now that n > 1 and pn = ej:
+
+	P(p) = P(pn at step 1) * P((p1, ..., pn-1)|pn at step 1)
+
+Note that (p1, ..., pn-1) is a permutation of the same elements except
+ej count is reduced to cj-1. The remaining steps are the same algorithm
+run on these n-1 elements, and their choices are independent of the
+first one.
+
+Now suppose that ∀ sequences of n-1 elements (c1' of e1', ...)
+the algorithm outputs any permutation with probability
+
+	c1'! * c2'! * ... * ck'! / (n - 1)!.
+
+Then
+
+	P(p) = P(pn at step 1) * c1! * ... * (cj - 1)! * ... * ck! / (n - 1)!
+
+If we assume that the index on the first step is chosen uniformly,
+the probability of choosing ej is P(pn at step 1) = cj / n. And therefore:
+
+	P(p) = c1! * c2! * ... * ck! / n!
+
+This inductive proof shows that the probability of getting a particular
+permutation is constant.
+*/
+func shuffle[T any](s []T) {
+	for i := len(s) - 1; i > 0; i-- {
+		j := rand.Intn(i + 1)
+		s[i], s[j] = s[j], s[i]
+	}
+}
+
+func initwb(n *NN) {
 	// for now initialize w/b to random values from [0, 1)
 	for l := range n.w {
 		for i := range n.w[l] {
 			for j := range n.w[l][i] {
-				n.w[l][i][j] = rand.Float64()
+				n.w[l][i][j] = rand.NormFloat64()
 			}
-			n.b[l][i] = rand.Float64()
-		}
-	}
-	t := newtrainctx(n)
-	for e := 0; e < epochs; e++ {
-		c := 0.0
-		for i := range data {
-			t.a[0], t.target = data[i][0], data[i][1]
-			forward(t)
-			c += cost(t.a[len(t.a)-1], t.target)
-			backprop(t) //fdiff(t, 0.00001)
-		}
-		fmt.Printf("epoch %v, cost %v\n", e, c)
-		for l := range n.w {
-			for i := range n.w[l] {
-				for j := range n.w[l][i] {
-					n.w[l][i][j] -= t.dCdw[l][i][j] * rate
-					t.dCdw[l][i][j] = 0
-				}
-				n.b[l][i] -= t.dCdb[l][i] * rate
-				t.dCdb[l][i] = 0
-			}
+			n.b[l][i] = rand.NormFloat64()
 		}
 	}
 }
 
-// TODO: multithreaded training
-// TODO: multithreaded evaluation
-func main() {
+func dobatch(t *T, batch [][2]Vector, rate float64) float64 {
+	c := 0.0
+	for i := range batch {
+		t.a[0], t.target = batch[i][0], batch[i][1]
+		forward(t)
+		c += cost(t.a[len(t.a)-1], t.target)
+		backprop(t) //fdiff(t, 0.00001)
+	}
+	rate /= float64(len(batch))
+	for l := range t.n.w {
+		for i := range t.n.w[l] {
+			for j := range t.n.w[l][i] {
+				t.n.w[l][i][j] -= t.dCdw[l][i][j] * rate
+				t.dCdw[l][i][j] = 0
+			}
+			t.n.b[l][i] -= t.dCdb[l][i] * rate
+			t.dCdb[l][i] = 0
+		}
+	}
+	return c
+}
+
+func train(n *NN, data [][2]Vector, epochs, batchsize int, rate float64) {
+	initwb(n)
+	t := newtrainctx(n)
+	for e := 0; e < epochs; e++ {
+		shuffle(data)
+		c := 0.0
+		todo := data
+		for len(todo) > 0 {
+			n := min(batchsize, len(todo))
+			c += dobatch(t, todo[:n], rate)
+			todo = todo[n:]
+		}
+		fmt.Printf("epoch %v, total cost %v\n", e, c)
+	}
+}
+
+func trainxor() {
 	n := newnn(sigmoid, 2, 2, 1)
 	train(n, [][2]Vector{
 		{{1, 1}, {0}},
 		{{1, 0}, {1}},
 		{{0, 1}, {1}},
 		{{0, 0}, {0}},
-	}, 100000, .2)
+	}, 100000, 4, .5)
 	e := newevalctx(n)
 	fmt.Println("-------------------")
 	fmt.Println(eval(e, Vector{1, 1}))
 	fmt.Println(eval(e, Vector{0, 1}))
 	fmt.Println(eval(e, Vector{1, 0}))
 	fmt.Println(eval(e, Vector{0, 0}))
+}
+
+func validate[T comparable](n *NN, data [][2]Vector, decoder func(Vector) T) {
+	e := newevalctx(n)
+	c := 0
+	for i := range data {
+		v := eval(e, data[i][0])
+		if decoder(v) == decoder(data[i][1]) {
+			c += 1
+		}
+	}
+	fmt.Printf("Valid: %d/%d (%f)\n", c, len(data), float64(c)/float64(len(data)))
+}
+
+func mnistdecoder(v Vector) int {
+	bug(len(v) != 10)
+	m := 0
+	for i := range v {
+		if v[i] > v[m] {
+			m = i
+		}
+	}
+	return m
+}
+
+func trainmnist() {
+	n := newnn(sigmoid, 784, 30, 10)
+	fmt.Println("loading the data")
+	data := mnist.Load()
+	train(n, data[:10000], 30, 10, 3)
+	fmt.Println("-------------------")
+	validate(n, data[10000:], mnistdecoder)
+}
+
+// TODO: concurrent training
+// TODO: concurrent evaluation
+func main() {
+	trainmnist()
 }

@@ -157,6 +157,17 @@ func forward(t *T) {
 	}
 }
 
+func reset(t *T) {
+	for l := range t.dCdw {
+		for i := range t.dCdw[l] {
+			for j := range t.dCdw[l][i] {
+				t.dCdw[l][i][j] = 0
+			}
+			t.dCdb[l][i] = 0
+		}
+	}
+}
+
 func ddx(t *T, x *float64, dx float64) float64 {
 	v := *x
 	*x = v - dx
@@ -311,41 +322,75 @@ func initwb(n *NN) {
 	}
 }
 
-func dobatch(t *T, batch [][2]Vector, rate float64) float64 {
-	c := 0.0
-	for i := range batch {
-		t.a[0], t.target = batch[i][0], batch[i][1]
-		forward(t)
-		c += cost(t.a[len(t.a)-1], t.target)
-		backprop(t) //fdiff(t, 0.00001)
-	}
-	rate /= float64(len(batch))
-	for l := range t.n.w {
-		for i := range t.n.w[l] {
-			for j := range t.n.w[l][i] {
-				t.n.w[l][i][j] -= t.dCdw[l][i][j] * rate
-				t.dCdw[l][i][j] = 0
-			}
-			t.n.b[l][i] -= t.dCdb[l][i] * rate
-			t.dCdb[l][i] = 0
+func trainer(n *NN, in chan [][2]Vector, out chan *T) {
+	t := newtrainctx(n)
+	for ubatch := range in {
+		reset(t)
+		for i := range ubatch {
+			t.a[0], t.target = ubatch[i][0], ubatch[i][1]
+			forward(t)
+			backprop(t) //fdiff(t, 0.00001)
 		}
+		out <- t
 	}
-	return c
 }
 
-func train(n *NN, data [][2]Vector, epochs, batchsize int, rate float64) {
+func train(n *NN, data [][2]Vector, epochs, batchsize, nproc int, rate float64) {
 	initwb(n)
+	in := make([]chan [][2]Vector, nproc)
+	for i := range in {
+		in[i] = make(chan [][2]Vector)
+	}
+	out := make(chan *T, nproc)
+	for i := 0; i < nproc; i++ {
+		go trainer(n, in[i], out)
+	}
 	t := newtrainctx(n)
 	for e := 0; e < epochs; e++ {
 		shuffle(data)
-		c := 0.0
 		todo := data
 		for len(todo) > 0 {
-			n := min(batchsize, len(todo))
-			c += dobatch(t, todo[:n], rate)
-			todo = todo[n:]
+			s := min(batchsize, len(todo))
+			u := s / nproc
+			m := s - u*nproc
+			sent := 0
+			for i := 0; i < s; sent++ {
+				bug(sent >= nproc)
+				if sent < m {
+					in[sent] <- todo[i:i+u+1]
+					i += u+1
+				} else {
+					in[sent] <- todo[i:i+u]
+					i += u
+				}
+			}
+			reset(t)
+			r := rate / float64(s)
+			for i := 0; i < sent; i++ {
+				tmp := <-out
+				for l := range tmp.dCdw {
+					for i := range tmp.dCdw[l] {
+						for j := range tmp.dCdw[l][i] {
+							t.dCdw[l][i][j] += tmp.dCdw[l][i][j]
+						}
+						t.dCdb[l][i] += tmp.dCdb[l][i]
+					}
+				}
+			}
+			for l := range t.dCdw {
+				for i := range t.dCdw[l] {
+					for j := range t.dCdw[l][i] {
+						n.w[l][i][j] -= t.dCdw[l][i][j]*r
+					}
+					n.b[l][i] -= t.dCdb[l][i]*r
+				}
+			}
+			todo = todo[s:]
 		}
-		fmt.Printf("epoch %v, total cost %v\n", e, c)
+		fmt.Printf("epoch %v, total cost %v\n", e, "??")
+	}
+	for i := range in {
+		close(in[i])
 	}
 }
 
@@ -356,7 +401,7 @@ func trainxor() {
 		{{1, 0}, {1}},
 		{{0, 1}, {1}},
 		{{0, 0}, {0}},
-	}, 100000, 4, .5)
+	}, 100000, 4, 1, .5)
 	e := newevalctx(n)
 	fmt.Println("-------------------")
 	fmt.Println(eval(e, Vector{1, 1}))
@@ -392,12 +437,11 @@ func trainmnist() {
 	n := newnn(sigmoid, 784, 30, 10)
 	fmt.Println("loading the data")
 	data := mnist.Load()
-	train(n, data[:10000], 30, 10, 3)
+	train(n, data[:10000], 200, 32, 2, 2)
 	fmt.Println("-------------------")
 	validate(n, data[10000:], mnistdecoder)
 }
 
-// TODO: concurrent training
 // TODO: concurrent evaluation
 func main() {
 	trainmnist()

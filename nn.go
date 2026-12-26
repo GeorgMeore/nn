@@ -93,6 +93,7 @@ func newevalctx(n *NN) *E {
 	return &e
 }
 
+// NOTE: the return value is valid until the next call
 func eval(e *E, in Vector) Vector {
 	bug(len(in) != len(e.n.w[0][0]))
 	out := Vector(nil)
@@ -107,7 +108,39 @@ func eval(e *E, in Vector) Vector {
 		}
 		in = out
 	}
-	return out // valid until the next call
+	return out
+}
+
+// NN gradient
+type G struct {
+	dCdb []Vector // ∂C/∂b
+	dCdw []Matrix // ∂C/∂w
+}
+
+func newgradient(n *NN) *G {
+	g := G{
+		dCdb: make([]Vector, len(n.w)),
+		dCdw: make([]Matrix, len(n.w)),
+	}
+	for l, w := range n.w {
+		g.dCdb[l] = make(Vector, len(w))
+		g.dCdw[l] = make(Matrix, len(w))
+		for i := range g.dCdw[l] {
+			g.dCdw[l][i] = make(Vector, len(w[i]))
+		}
+	}
+	return &g
+}
+
+func reset(g *G) {
+	for l := range g.dCdw {
+		for i := range g.dCdw[l] {
+			for j := range g.dCdw[l][i] {
+				g.dCdw[l][i][j] = 0
+			}
+			g.dCdb[l][i] = 0
+		}
+	}
 }
 
 // training context
@@ -116,9 +149,8 @@ type T struct {
 	a      []Vector
 	df     []Vector // f'(z)
 	target Vector   // expected output
+	G               // accumulated gradient
 	dCdz   []Vector // ẟ
-	dCdb   []Vector // ∂C/∂b
-	dCdw   []Matrix // ∂C/∂w
 }
 
 func newtrainctx(n *NN) *T {
@@ -126,19 +158,13 @@ func newtrainctx(n *NN) *T {
 		n:    n,
 		a:    make([]Vector, len(n.w)+1),
 		df:   make([]Vector, len(n.w)),
-		dCdb: make([]Vector, len(n.w)),
-		dCdw: make([]Matrix, len(n.w)),
+		G:    *newgradient(n),
 		dCdz: make([]Vector, len(n.w)),
 	}
 	// t.a[0] is assigned to the input in the training code
 	for l, w := range n.w {
 		t.a[l+1] = make(Vector, len(w))
 		t.df[l] = make(Vector, len(w))
-		t.dCdb[l] = make(Vector, len(w))
-		t.dCdw[l] = make(Matrix, len(w))
-		for i := range t.dCdw[l] {
-			t.dCdw[l][i] = make(Vector, len(w[i]))
-		}
 		t.dCdz[l] = make(Vector, len(w))
 	}
 	return &t
@@ -153,17 +179,6 @@ func forward(t *T) {
 				z += w[i][j] * t.a[l][j]
 			}
 			t.a[l+1][i], t.df[l][i] = t.n.f(z)
-		}
-	}
-}
-
-func reset(t *T) {
-	for l := range t.dCdw {
-		for i := range t.dCdw[l] {
-			for j := range t.dCdw[l][i] {
-				t.dCdw[l][i][j] = 0
-			}
-			t.dCdb[l][i] = 0
 		}
 	}
 }
@@ -322,75 +337,114 @@ func initwb(n *NN) {
 	}
 }
 
-func trainer(n *NN, in chan [][2]Vector, out chan *T) {
+func handle(t *T, batch [][2]Vector) {
+	reset(&t.G)
+	for i := range batch {
+		t.a[0], t.target = batch[i][0], batch[i][1]
+		forward(t)
+		backprop(t) //fdiff(t, 0.00001)
+	}
+}
+
+type TPool struct {
+	nproc int
+	in    []chan [][2]Vector
+	out   chan *G
+	t     *T
+	g     *G
+}
+
+func trainer(n *NN, in chan [][2]Vector, out chan *G) {
 	t := newtrainctx(n)
 	for ubatch := range in {
-		reset(t)
-		for i := range ubatch {
-			t.a[0], t.target = ubatch[i][0], ubatch[i][1]
-			forward(t)
-			backprop(t) //fdiff(t, 0.00001)
+		handle(t, ubatch)
+		out <- &t.G
+	}
+}
+
+func startpool(n *NN, nproc int) *TPool {
+	bug(nproc < 1)
+	p := TPool{nproc: nproc}
+	if nproc == 1 {
+		// no worker routines/channels, submit does
+		// computations synchronously
+		p.t = newtrainctx(n)
+		return &p
+	}
+	p.out = make(chan *G, nproc)
+	p.in = make([]chan [][2]Vector, nproc)
+	for i := range p.in {
+		p.in[i] = make(chan [][2]Vector)
+		go trainer(n, p.in[i], p.out)
+	}
+	p.g = newgradient(n)
+	return &p
+}
+
+// NOTE: the return value is valid until the next call
+func submit(p *TPool, batch [][2]Vector) *G {
+	if p.nproc == 1 {
+		handle(p.t, batch)
+		return &p.t.G
+	}
+	n := len(batch)
+	u := n / p.nproc
+	m := n - u*p.nproc
+	sent := 0
+	for i := 0; i < n; sent++ {
+		bug(sent >= p.nproc)
+		if sent < m {
+			p.in[sent] <- batch[i : i+u+1]
+			i += u + 1
+		} else {
+			p.in[sent] <- batch[i : i+u]
+			i += u
 		}
-		out <- t
+	}
+	// reset while we're waiting for the microbatches to be computed
+	reset(p.g)
+	for i := 0; i < sent; i++ {
+		g := <-p.out
+		for l := range g.dCdw {
+			for i := range g.dCdw[l] {
+				for j := range g.dCdw[l][i] {
+					p.g.dCdw[l][i][j] += g.dCdw[l][i][j]
+				}
+				p.g.dCdb[l][i] += g.dCdb[l][i]
+			}
+		}
+	}
+	return p.g
+}
+
+func stoppool(p *TPool) {
+	for i := range p.in {
+		close(p.in[i])
 	}
 }
 
 func train(n *NN, data [][2]Vector, epochs, batchsize, nproc int, rate float64) {
 	initwb(n)
-	in := make([]chan [][2]Vector, nproc)
-	for i := range in {
-		in[i] = make(chan [][2]Vector)
-	}
-	out := make(chan *T, nproc)
-	for i := 0; i < nproc; i++ {
-		go trainer(n, in[i], out)
-	}
-	t := newtrainctx(n)
+	p := startpool(n, nproc)
+	defer stoppool(p)
 	for e := 0; e < epochs; e++ {
 		shuffle(data)
-		todo := data
-		for len(todo) > 0 {
+		for todo := data; len(todo) > 0; {
 			s := min(batchsize, len(todo))
-			u := s / nproc
-			m := s - u*nproc
-			sent := 0
-			for i := 0; i < s; sent++ {
-				bug(sent >= nproc)
-				if sent < m {
-					in[sent] <- todo[i:i+u+1]
-					i += u+1
-				} else {
-					in[sent] <- todo[i:i+u]
-					i += u
-				}
-			}
-			reset(t)
+			g := submit(p, todo[:s])
 			r := rate / float64(s)
-			for i := 0; i < sent; i++ {
-				tmp := <-out
-				for l := range tmp.dCdw {
-					for i := range tmp.dCdw[l] {
-						for j := range tmp.dCdw[l][i] {
-							t.dCdw[l][i][j] += tmp.dCdw[l][i][j]
-						}
-						t.dCdb[l][i] += tmp.dCdb[l][i]
+			for l := range g.dCdw {
+				for i := range g.dCdw[l] {
+					for j := range g.dCdw[l][i] {
+						n.w[l][i][j] -= g.dCdw[l][i][j] * r
 					}
-				}
-			}
-			for l := range t.dCdw {
-				for i := range t.dCdw[l] {
-					for j := range t.dCdw[l][i] {
-						n.w[l][i][j] -= t.dCdw[l][i][j]*r
-					}
-					n.b[l][i] -= t.dCdb[l][i]*r
+					n.b[l][i] -= g.dCdb[l][i] * r
 				}
 			}
 			todo = todo[s:]
 		}
+		// TODO: do I want to print cost here?
 		fmt.Printf("epoch %v, total cost %v\n", e, "??")
-	}
-	for i := range in {
-		close(in[i])
 	}
 }
 
@@ -437,7 +491,7 @@ func trainmnist() {
 	n := newnn(sigmoid, 784, 30, 10)
 	fmt.Println("loading the data")
 	data := mnist.Load()
-	train(n, data[:10000], 200, 32, 2, 2)
+	train(n, data[:10000], 200, 32, 3, 2)
 	fmt.Println("-------------------")
 	validate(n, data[10000:], mnistdecoder)
 }

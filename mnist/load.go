@@ -1,7 +1,9 @@
 package mnist
 
-import "encoding/binary"
-import _ "embed"
+import (
+	_ "embed"
+	"encoding/binary"
+)
 
 var images [][]byte
 var labels []byte

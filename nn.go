@@ -1,10 +1,12 @@
 package main
 
-import "fmt"
-import "math"
-import "math/rand"
+import (
+	"fmt"
+	"math"
+	"math/rand"
 
-import "nn/mnist"
+	"nn/mnist"
+)
 
 func bug(c bool) {
 	if c {

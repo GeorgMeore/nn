@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 )
 
+// TODO: implement a generic idx format parser and writer?
+
 var images [][]byte
 var labels []byte
 

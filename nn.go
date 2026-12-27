@@ -117,6 +117,7 @@ func eval(e *E, in Vector) Vector {
 type G struct {
 	dCdb []Vector // ∂C/∂b
 	dCdw []Matrix // ∂C/∂w
+	c    float64  // cost value
 }
 
 func newgradient(n *NN) *G {
@@ -135,6 +136,7 @@ func newgradient(n *NN) *G {
 }
 
 func reset(g *G) {
+	g.c = 0.0
 	for l := range g.dCdw {
 		for i := range g.dCdw[l] {
 			for j := range g.dCdw[l][i] {
@@ -344,6 +346,7 @@ func handle(t *T, batch [][2]Vector) {
 	for i := range batch {
 		t.a[0], t.target = batch[i][0], batch[i][1]
 		forward(t)
+		t.c += cost(t.a[len(t.a)-1], t.target)
 		backprop(t) //fdiff(t, 0.00001)
 	}
 }
@@ -407,6 +410,7 @@ func submit(p *TPool, batch [][2]Vector) *G {
 	reset(p.g)
 	for i := 0; i < sent; i++ {
 		g := <-p.out
+		p.g.c += g.c
 		for l := range g.dCdw {
 			for i := range g.dCdw[l] {
 				for j := range g.dCdw[l][i] {
@@ -431,10 +435,12 @@ func train(n *NN, data [][2]Vector, epochs, batchsize, nproc int, rate float64) 
 	defer stoppool(p)
 	for e := 0; e < epochs; e++ {
 		shuffle(data)
+		c := 0.0
 		for todo := data; len(todo) > 0; {
 			s := min(batchsize, len(todo))
 			g := submit(p, todo[:s])
 			r := rate / float64(s)
+			c += g.c
 			for l := range g.dCdw {
 				for i := range g.dCdw[l] {
 					for j := range g.dCdw[l][i] {
@@ -445,8 +451,7 @@ func train(n *NN, data [][2]Vector, epochs, batchsize, nproc int, rate float64) 
 			}
 			todo = todo[s:]
 		}
-		// TODO: do I want to print cost here?
-		fmt.Printf("epoch %v, total cost %v\n", e, "??")
+		fmt.Printf("epoch %v, total cost %v\n", e, c)
 	}
 }
 
@@ -493,7 +498,7 @@ func trainmnist() {
 	n := newnn(sigmoid, 784, 30, 10)
 	fmt.Println("loading the data")
 	data := mnist.Load()
-	train(n, data[:10000], 200, 32, 3, 2)
+	train(n, data[:10000], 100, 24, 4, 2.0)
 	fmt.Println("-------------------")
 	validate(n, data[10000:], mnistdecoder)
 }
